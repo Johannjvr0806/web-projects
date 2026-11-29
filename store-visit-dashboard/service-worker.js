@@ -1,6 +1,6 @@
 "use strict";
 
-const CACHE_NAME = "pnp-store-visit-dashboard-v2";
+const CACHE_NAME = "pnp-store-visit-dashboard-v3";
 const APP_SHELL = [
   "./",
   "./index.html",

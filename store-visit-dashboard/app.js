@@ -2,34 +2,24 @@
 
 const standards = {
   "Sales Floor": [
-    "Lease line and entrance",
-    "Team deployment",
-    "Layout and flow",
-    "Tables and flat packs",
-    "Walls and fixtures",
-    "Hanger discipline",
-    "Signage and pricing",
-    "Department execution",
-    "Fitting rooms",
-    "Till point",
-    "Housekeeping"
+    "Entrance, layout, fitting rooms & till point",
+    "Team deployment & floor readiness",
+    "Out-of-lines, stock availability & floor replenishment",
+    "Merchandising, fixtures, hangers & departments",
+    "Signage, pricing & trade/NLP execution",
+    "Housekeeping & floor safety"
   ],
   "Back of House": [
-    "Stockroom organisation",
-    "Walkways and safety",
-    "Boxes and stock handling",
-    "Hanger station",
-    "IBT and delivery controls",
-    "Lay-bye controls",
-    "Damages and write-offs",
-    "Manager administration"
+    "Stockroom organisation, walkways & safety",
+    "Stock handling, boxes & hanger station",
+    "Deliveries, stock-in-transit & lay-bye controls",
+    "Damages, write-offs, maintenance & manager admin"
   ],
   "Leadership and Culture": [
-    "Lead: Be on the floor",
+    "Lead: Be on the floor & visible",
     "Align: One team, one plan",
-    "Recognise: Say it on the day",
-    "Empower: Fix it at the front",
-    "Sustain: Protect the energy"
+    "Recognise & empower on the day",
+    "Sustain: Protect team energy"
   ],
   "Previous Actions": [
     "Previous visit actions completed and evidence available"
@@ -489,8 +479,8 @@ function visit() {
         ${["Routine visit", "Follow-up visit", "Peak trade visit", "Stocktake follow-up", "Regional action follow-up"].map((type) =>
     `<option ${currentDraft.visitType === type ? "selected" : ""}>${type}</option>`).join("")}
       </select></div>
-      <div class="field visitNotesField"><label for="focus">GENERAL NOTES (OPTIONAL)</label>
-        <textarea id="focus" rows="2" placeholder="Visit focus and notes">${escapeHtml(currentDraft.focus)}</textarea>
+      <div class="field visitNotesField"><label for="focus">STORE BRIEFING &amp; MANAGEMENT FOCUS (OPTIONAL)</label>
+        <textarea id="focus" rows="2" placeholder="Key store focus, deadlines and required proof (e.g. photos by EOD)">${escapeHtml(currentDraft.focus)}</textarea>
       </div>
     </div>
   </div>
@@ -509,6 +499,13 @@ function getAnswerPhotos(answer) {
   if (!answer) return [];
   if (Array.isArray(answer.photos) && answer.photos.length) return answer.photos;
   return answer.photo ? [answer.photo] : [];
+}
+
+function resolveStandardLabel(key) {
+  const section = key.split("-").slice(0, -1).join("-");
+  const index = Number(key.split("-").at(-1));
+  const title = standards[section]?.[index] || key;
+  return { section, index, title, fullTitle: `${section}: ${title}` };
 }
 
 function renderIssueCards(issues) {
@@ -531,14 +528,13 @@ function getFlaggedStandards(answers = getDraft().answers) {
   return Object.entries(answers)
     .filter(([, answer]) => ["Action Required", "Partially Compliant"].includes(answer?.result))
     .map(([key, answer]) => {
-      const section = key.split("-").slice(0, -1).join("-");
-      const index = Number(key.split("-").at(-1));
+      const { section, index, title } = resolveStandardLabel(key);
       const photos = getAnswerPhotos(answer);
       return {
         key,
         section,
         index,
-        title: standards[section]?.[index] || key,
+        title,
         result: answer.result,
         observation: answer.observation || "",
         action: answer.action || "",
@@ -602,7 +598,7 @@ function renderStandardWorkspace(section) {
       </div></fieldset>
       <div class="standardEvidence">
         <div class="field"><label for="observation-${safe(selectedKey)}">OBSERVATION / COMMENT</label>
-          <textarea id="observation-${safe(selectedKey)}" data-f="observation" rows="3" placeholder="Describe what you observed">${escapeHtml(selected.observation)}</textarea>
+          <textarea id="observation-${safe(selectedKey)}" data-f="observation" rows="3" placeholder="Describe what you observed (e.g. out-of-line departments, missing signage, BOH gaps)">${escapeHtml(selected.observation)}</textarea>
         </div>
         <div class="field"><label>PHOTOS (OPTIONAL)</label>
           <label class="photoUpload"><input type="file" data-photo-key="${escapeHtml(selectedKey)}" accept="image/*" multiple>
@@ -793,8 +789,9 @@ function renderReportPreview() {
   const findings = Object.entries(latest.answers || {}).filter(([, answer]) => answer.result);
   const issueCards = (section) => findings.filter(([key]) => key.startsWith(section)).slice(0, 3).map(([key, answer]) => {
     const photos = getAnswerPhotos(answer);
+    const { title } = resolveStandardLabel(key);
     return `
-      <div class="previewFinding"><b>${escapeHtml(standards[key.split("-").slice(0, -1).join("-")]?.[Number(key.split("-").at(-1))] || key)}</b>
+      <div class="previewFinding"><b>${escapeHtml(title)}</b>
         <span class="pill ${statusClass(answer.result)}">${escapeHtml(answer.result)}</span>
         ${answer.observation ? `<small>${escapeHtml(answer.observation)}</small>` : ""}
         ${photos[0] ? `<img src="${photos[0]}" alt="Finding photo">` : ""}
@@ -961,12 +958,13 @@ function buildActions(completedDraft = getDraft()) {
   Object.entries(completedDraft.answers || {}).forEach(([key, answer]) => {
     if (!["Partially Compliant", "Action Required"].includes(answer.result)) return;
     const photos = getAnswerPhotos(answer);
+    const { section, fullTitle } = resolveStandardLabel(key);
     newActions.push({
       id: `${completedDraft.id}-standard-${safe(key)}`,
       visitId: completedDraft.id,
       store: `${completedDraft.storeName} ${completedDraft.storeCode}`,
-      area: key.split("-").slice(0, -1).join("-"),
-      issue: answer.observation || key,
+      area: section,
+      issue: answer.observation || fullTitle,
       action: answer.action || "Correct standard",
       owner: answer.owner || "Store Manager",
       priority: answer.priority || "Medium",
@@ -1223,11 +1221,10 @@ function renderReportFindingsGroup(entries, allowedSections, emptyMessage) {
   });
   if (!filtered.length) return `<div class="empty">${emptyMessage}</div>`;
   return filtered.map(([key, answer]) => {
-    const section = key.split("-").slice(0, -1).join("-");
-    const index = Number(key.split("-").at(-1));
+    const { fullTitle } = resolveStandardLabel(key);
     const photos = getAnswerPhotos(answer);
     return `<div class="standard reportStandard">
-      <div><h3>${escapeHtml(section)}: ${escapeHtml(standards[section]?.[index] || key)}</h3>
+      <div><h3>${escapeHtml(fullTitle)}</h3>
         <p><b>Result:</b> ${escapeHtml(answer.result || "Not recorded")}</p>
         ${answer.observation ? `<p><b>Observation:</b> ${escapeHtml(answer.observation)}</p>` : ""}
         ${answer.action ? `<p><b>Required:</b> ${escapeHtml(answer.action)}</p>` : ""}
@@ -1261,11 +1258,33 @@ function showReport(item, isDraft = false) {
       <span><b>Store manager:</b> ${escapeHtml(item.manager || "Not recorded")}</span>
       <span><b>Area manager:</b> ${escapeHtml(item.areaManager || "")}</span></div>
   </div>
-  <div class="card"><div class="sectionTitle"><h2>Flagged Standards (${flaggedItems.length})</h2></div>
-    ${flaggedItems.length ? flaggedItems.map(([key, answer]) => `<div class="reportCheck">
-      <span><b>${escapeHtml(key.replace(/-\d+$/, ""))}</b> — ${escapeHtml(standards[key.split("-").slice(0, -1).join("-")]?.[Number(key.split("-").at(-1))] || key)}${answer.action ? ` (${escapeHtml(answer.action)})` : ""}</span>
-      <b>${escapeHtml(answer.result)}</b>
-    </div>`).join("") : '<div class="empty">No standards flagged for follow-up.</div>'}
+  ${item.focus ? `<div class="note" style="margin-bottom:16px"><b>Store briefing &amp; management focus:</b> ${escapeHtml(item.focus)}</div>` : ""}
+  <div class="card"><div class="sectionTitle"><h2>Store Action Plan (${flaggedItems.length + (item.issues || []).length})</h2></div>
+    ${flaggedItems.length || (item.issues || []).length ? `<div class="tableWrap"><table>
+      <thead><tr><th>#</th><th>Area / Standard</th><th>Finding &amp; Required Action</th><th>Owner</th><th>Priority</th><th>Due Date</th></tr></thead>
+      <tbody>
+        ${flaggedItems.map(([key, answer], idx) => {
+          const { fullTitle } = resolveStandardLabel(key);
+          const summary = [answer.observation, answer.action ? `Action: ${answer.action}` : ""].filter(Boolean).join(" — ") || answer.result;
+          return `<tr>
+            <td>${idx + 1}</td>
+            <td><b>${escapeHtml(fullTitle)}</b></td>
+            <td>${escapeHtml(summary)}</td>
+            <td>${escapeHtml(answer.owner || "Store Manager")}</td>
+            <td><span class="pill ${["High", "Critical"].includes(answer.priority) ? "open" : "amber"}">${escapeHtml(answer.priority || "Medium")}</span></td>
+            <td>${escapeHtml(answer.dueDate || addDaysToIsoDate(item.date, 7))}</td>
+          </tr>`;
+        }).join("")}
+        ${(item.issues || []).map((issue, idx) => `<tr>
+          <td>${flaggedItems.length + idx + 1}</td>
+          <td><b>Visit Issue</b></td>
+          <td>${escapeHtml(issue.comment || "Photo added; review and resolve.")}</td>
+          <td>Store Manager</td>
+          <td><span class="pill amber">Medium</span></td>
+          <td>${escapeHtml(addDaysToIsoDate(item.date, 7))}</td>
+        </tr>`).join("")}
+      </tbody>
+    </table></div>` : '<div class="empty">No standards flagged for follow-up.</div>'}
   </div>
   <div class="card"><div class="sectionTitle"><h2>Operational Standards (${Number(item.operational || 0)}%)</h2></div>
     ${renderReportFindingsGroup(answerEntries, OPERATIONAL_SECTIONS, "No operational standards were recorded.")}</div>
@@ -1280,7 +1299,6 @@ function showReport(item, isDraft = false) {
       </div>`;
   }).join("") : '<div class="empty">No issues or follow-up actions were recorded.</div>'}
   </div>
-  ${item.focus ? `<div class="note"><b>Management focus:</b> ${escapeHtml(item.focus)}</div>` : ""}
   <div class="footerActions noPrint">${isDraft
     ? '<button class="secondary" data-back-to-visit>Back to Visit</button>'
     : '<button class="secondary" data-page="reports">Back to Reports</button>'}</div>`;
@@ -1356,7 +1374,7 @@ function drawReportFooter(pdf, margin, pageHeight, pageNumber, totalPages) {
   pdf.setFont("helvetica", "normal");
   pdf.setFontSize(8);
   pdf.setTextColor(107, 119, 133);
-  pdf.text("PnP Clothing  |  Store Visit Report", margin, pageHeight - 8);
+  pdf.text("PnP Clothing  |  Store Visit Feedback & Execution Report", margin, pageHeight - 8);
   pdf.text(`Page ${pageNumber} of ${totalPages}`, pageWidth - margin, pageHeight - 8, { align: "right" });
 }
 
@@ -1368,6 +1386,89 @@ function drawSectionHeading(pdf, title, x, y) {
   pdf.setDrawColor(217, 45, 32);
   pdf.setLineWidth(0.8);
   pdf.line(x, y + 2.5, x + 18, y + 2.5);
+}
+
+function drawStoreActionPlanPdfTable(pdf, actionRows, y, pageHeight, margin, contentWidth, storeName, navy, red, ink, muted) {
+  if (!actionRows.length) return y;
+  y = ensureReportSpace(pdf, y, 24, pageHeight, margin, storeName);
+  drawSectionHeading(pdf, `Store Action Plan (${actionRows.length})`, margin, y);
+  y += 8;
+
+  const colWidths = [
+    contentWidth * 0.06,
+    contentWidth * 0.25,
+    contentWidth * 0.37,
+    contentWidth * 0.17,
+    contentWidth * 0.15
+  ];
+  const colX = [
+    margin,
+    margin + colWidths[0],
+    margin + colWidths[0] + colWidths[1],
+    margin + colWidths[0] + colWidths[1] + colWidths[2],
+    margin + colWidths[0] + colWidths[1] + colWidths[2] + colWidths[3]
+  ];
+
+  const drawActionHeader = () => {
+    pdf.setFillColor(...navy);
+    pdf.roundedRect(margin, y, contentWidth, 11, 1.5, 1.5, "F");
+    pdf.setFont("helvetica", "bold");
+    pdf.setFontSize(7.5);
+    pdf.setTextColor(255, 255, 255);
+    pdf.text("#", colX[0] + 2.5, y + 7.2);
+    pdf.text("AREA / STANDARD", colX[1] + 2, y + 7.2);
+    pdf.text("FINDING & REQUIRED ACTION", colX[2] + 2, y + 7.2);
+    pdf.text("OWNER", colX[3] + 2, y + 7.2);
+    pdf.text("DUE / PRIORITY", colX[4] + 2, y + 7.2);
+    y += 11;
+  };
+
+  drawActionHeader();
+
+  actionRows.forEach((row, idx) => {
+    const areaLines = pdf.splitTextToSize(row.areaLabel, colWidths[1] - 4);
+    const detailText = [
+      row.observation ? `Finding: ${row.observation}` : "",
+      row.action ? `Action: ${row.action}` : ""
+    ].filter(Boolean).join("\n") || row.result || "Action required";
+    const detailLines = pdf.splitTextToSize(detailText, colWidths[2] - 4);
+    const ownerLines = pdf.splitTextToSize(row.owner || "Store Manager", colWidths[3] - 4);
+    const dueLines = pdf.splitTextToSize(`${row.dueDate || "7 days"}\n(${row.priority || "Medium"})`, colWidths[4] - 4);
+
+    const maxLines = Math.max(areaLines.length, detailLines.length, ownerLines.length, dueLines.length);
+    const rowHeight = Math.max(12, maxLines * 4.3 + 5);
+    const previousY = y;
+    y = ensureReportSpace(pdf, y, rowHeight, pageHeight, margin, storeName);
+    if (y < previousY) drawActionHeader();
+
+    if (idx % 2 === 0) {
+      pdf.setFillColor(246, 248, 250);
+      pdf.rect(margin, y, contentWidth, rowHeight, "F");
+    }
+    pdf.setDrawColor(225, 231, 236);
+    pdf.line(margin, y + rowHeight, margin + contentWidth, y + rowHeight);
+
+    pdf.setFont("helvetica", "bold");
+    pdf.setFontSize(8);
+    pdf.setTextColor(...navy);
+    pdf.text(String(idx + 1), colX[0] + 2.5, y + 5.5);
+    pdf.text(areaLines, colX[1] + 2, y + 5.5);
+
+    pdf.setFont("helvetica", "normal");
+    pdf.setTextColor(...ink);
+    pdf.text(detailLines, colX[2] + 2, y + 5.5);
+
+    pdf.setTextColor(...muted);
+    pdf.text(ownerLines, colX[3] + 2, y + 5.5);
+
+    pdf.setFont("helvetica", "bold");
+    pdf.setTextColor(...(["High", "Critical"].includes(row.priority) ? red : ink));
+    pdf.text(dueLines, colX[4] + 2, y + 5.5);
+
+    y += rowHeight;
+  });
+
+  return y + 8;
 }
 
 function drawStandardsPdfGroup(pdf, title, entries, y, pageHeight, margin, contentWidth, storeName, navy, ink, muted) {
@@ -1390,10 +1491,8 @@ function drawStandardsPdfGroup(pdf, title, entries, y, pageHeight, margin, conte
   };
   drawStandardsHeader();
   entries.forEach(([key, answer], rowIndex) => {
-    const section = key.split("-").slice(0, -1).join("-");
-    const index = Number(key.split("-").at(-1));
-    const label = `${section}: ${standards[section]?.[index] || key}`;
-    const labelLines = pdf.splitTextToSize(label, standardWidths[0] - 7);
+    const { fullTitle } = resolveStandardLabel(key);
+    const labelLines = pdf.splitTextToSize(fullTitle, standardWidths[0] - 7);
     const resultLines = pdf.splitTextToSize(answer.result, standardWidths[1] - 5);
     const followUpLines = pdf.splitTextToSize(answer.action || (["Action Required", "Partially Compliant"].includes(answer.result) ? "Action open" : "-"), standardWidths[2] - 5);
     const rowHeight = Math.max(11, Math.max(labelLines.length, resultLines.length, followUpLines.length) * 4.5 + 5);
@@ -1489,7 +1588,70 @@ async function downloadReport(item) {
   pdf.setTextColor(...muted);
   pdf.text(`STORE MANAGER  ${item.manager || "Not recorded"}     VISIT TYPE  ${item.visitType || "Store audit"}`, margin + 1, infoY + infoHeight + 13);
 
-  y = infoY + infoHeight + 25;
+  y = infoY + infoHeight + 21;
+
+  if (item.focus) {
+    const focusLines = pdf.splitTextToSize(item.focus, contentWidth - 12);
+    const focusBoxHeight = Math.max(18, focusLines.length * 4.5 + 12);
+    y = ensureReportSpace(pdf, y, focusBoxHeight + 6, pageHeight, margin, storeName);
+    pdf.setFillColor(245, 248, 251);
+    pdf.setDrawColor(210, 220, 228);
+    pdf.roundedRect(margin, y, contentWidth, focusBoxHeight, 2, 2, "FD");
+    pdf.setFillColor(...red);
+    pdf.rect(margin, y, 2.2, focusBoxHeight, "F");
+    pdf.setFont("helvetica", "bold");
+    pdf.setFontSize(8.5);
+    pdf.setTextColor(...navy);
+    pdf.text("STORE BRIEFING & MANAGEMENT FOCUS", margin + 6, y + 6.5);
+    pdf.setFont("helvetica", "normal");
+    pdf.setFontSize(9);
+    pdf.setTextColor(...ink);
+    pdf.text(focusLines, margin + 6, y + 12.5);
+    y += focusBoxHeight + 8;
+  } else {
+    y += 4;
+  }
+
+  const actionPlanRows = [
+    ...answerEntries
+      .filter(([, answer]) => ["Partially Compliant", "Action Required"].includes(answer.result))
+      .map(([key, answer]) => {
+        const { fullTitle } = resolveStandardLabel(key);
+        return {
+          areaLabel: fullTitle,
+          result: answer.result,
+          observation: answer.observation,
+          action: answer.action || "Correct standard",
+          owner: answer.owner || "Store Manager",
+          priority: answer.priority || (answer.result === "Action Required" ? "High" : "Medium"),
+          dueDate: answer.dueDate || addDaysToIsoDate(item.date, 7)
+        };
+      }),
+    ...(item.issues || []).map((issue) => ({
+      areaLabel: "Visit Issue",
+      result: "Action Required",
+      observation: issue.comment || "Photo evidence attached",
+      action: "Review and resolve issue",
+      owner: "Store Manager",
+      priority: "Medium",
+      dueDate: addDaysToIsoDate(item.date, 7)
+    }))
+  ];
+
+  y = drawStoreActionPlanPdfTable(
+    pdf,
+    actionPlanRows,
+    y,
+    pageHeight,
+    margin,
+    contentWidth,
+    storeName,
+    navy,
+    red,
+    ink,
+    muted
+  );
+
   y = drawStandardsPdfGroup(
     pdf,
     `Operational Standards (${Number(item.operational || 0)}%)`,
@@ -1521,11 +1683,10 @@ async function downloadReport(item) {
   answerEntries
     .filter(([, answer]) => ["Partially Compliant", "Action Required"].includes(answer.result) || answer.observation || getAnswerPhotos(answer).length)
     .forEach(([key, answer]) => {
-      const section = key.split("-").slice(0, -1).join("-");
-      const index = Number(key.split("-").at(-1));
+      const { fullTitle } = resolveStandardLabel(key);
       const photos = getAnswerPhotos(answer);
       reportItems.push({
-        title: `${section}: ${standards[section]?.[index] || key}`,
+        title: fullTitle,
         result: answer.result,
         observation: answer.observation,
         action: answer.action,
@@ -1536,7 +1697,7 @@ async function downloadReport(item) {
       });
       photos.slice(1).forEach((extraPhoto, pIdx) => {
         reportItems.push({
-          title: `${section}: ${standards[section]?.[index] || key} (Photo ${pIdx + 2})`,
+          title: `${fullTitle} (Photo ${pIdx + 2})`,
           observation: answer.observation ? `Additional photo for: ${answer.observation}` : "Additional evidence photo",
           imageUrl: extraPhoto
         });
@@ -1561,7 +1722,7 @@ async function downloadReport(item) {
 
   y += 2;
   y = ensureReportSpace(pdf, y, 20, pageHeight, margin, storeName);
-  drawSectionHeading(pdf, `Issue & Action Logs (${reportItems.length})`, margin, y);
+  drawSectionHeading(pdf, `Photo & Finding Evidence (${reportItems.length})`, margin, y);
   y += 9;
   if (!reportItems.length) {
     pdf.setFont("helvetica", "normal");
@@ -1625,7 +1786,7 @@ async function downloadReport(item) {
       pdf.setFont("helvetica", "bold");
       pdf.setFontSize(9);
       pdf.setTextColor(...navy);
-      pdf.text(`Action Item #${index + 1} - ${reportItem.title}${firstSegment ? "" : " (continued)"}`, margin + cardPadding, y + 6.5);
+      pdf.text(`Finding #${index + 1} - ${reportItem.title}${firstSegment ? "" : " (continued)"}`, margin + cardPadding, y + 6.5);
       if (includeImage) {
         const imageX = margin + cardPadding;
         const imageY = textStartY;
@@ -1644,15 +1805,6 @@ async function downloadReport(item) {
       firstSegment = false;
       if (lineOffset < commentLines.length) y = startReportPage(pdf, storeName, margin);
     }
-  }
-
-  if (item.focus) {
-    y = ensureReportSpace(pdf, y + 3, 14, pageHeight, margin, storeName);
-    drawSectionHeading(pdf, "Management Focus", margin, y);
-    pdf.setFont("helvetica", "normal");
-    pdf.setFontSize(9);
-    pdf.setTextColor(...ink);
-    pdf.text(pdf.splitTextToSize(item.focus, contentWidth), margin, y + 8);
   }
 
   const totalPages = pdf.internal.getNumberOfPages();

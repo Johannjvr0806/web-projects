@@ -62,36 +62,97 @@ const STORAGE_KEYS = {
   draft: "draft",
   settings: "settings"
 };
+
+const IDB_CONFIG = {
+  name: "pnp_store_visits_db",
+  version: 1,
+  storeName: "kv"
+};
+
 const $ = (selector, root = document) => root.querySelector(selector);
 const content = $("#content");
 const statusMessage = $("#statusMessage");
 const pendingPhotoReads = new Set();
+
 let actionStatusFilter = "All statuses";
 let activeTab = "Sales Floor";
 let activeStandardIndex = 0;
 let autoSaveTimer = null;
 const actionFilters = { store: "All stores", status: "All statuses", priority: "All priorities", overdue: false };
-let startupError = null;
-let draft;
-try {
-  draft = loadDraft();
-} catch (error) {
-  draft = createDraft();
-  startupError = error;
-}
 
-const DB = {
-  get(key, fallback) {
-    const stored = localStorage.getItem(key);
-    return stored === null ? fallback : JSON.parse(stored);
-  },
-  set(key, value) {
-    localStorage.setItem(key, JSON.stringify(value));
-  },
-  remove(key) {
-    localStorage.removeItem(key);
+const state = {
+  visits: [],
+  actions: [],
+  draft: null,
+  settings: {
+    areaManager: "Johann Janse van Rensburg",
+    reportBrand: "PnP Clothing"
   }
 };
+
+let dbInstance = null;
+
+function openIdb() {
+  if (dbInstance) return Promise.resolve(dbInstance);
+  if (!("indexedDB" in window)) {
+    return Promise.reject(new Error("IndexedDB is not supported in this browser."));
+  }
+  return new Promise((resolve, reject) => {
+    const request = indexedDB.open(IDB_CONFIG.name, IDB_CONFIG.version);
+    request.addEventListener("upgradeneeded", () => {
+      const db = request.result;
+      if (!db.objectStoreNames.contains(IDB_CONFIG.storeName)) {
+        db.createObjectStore(IDB_CONFIG.storeName);
+      }
+    });
+    request.addEventListener("success", () => {
+      dbInstance = request.result;
+      resolve(dbInstance);
+    });
+    request.addEventListener("error", () => {
+      reject(request.error || new Error("Could not open local database."));
+    });
+  });
+}
+
+function idbGet(key) {
+  return openIdb().then((db) => new Promise((resolve, reject) => {
+    const tx = db.transaction(IDB_CONFIG.storeName, "readonly");
+    const store = tx.objectStore(IDB_CONFIG.storeName);
+    const req = store.get(key);
+    req.addEventListener("success", () => resolve(req.result));
+    req.addEventListener("error", () => reject(req.error || new Error(`Failed reading ${key}`)));
+  }));
+}
+
+function idbSet(key, value) {
+  return openIdb().then((db) => new Promise((resolve, reject) => {
+    const tx = db.transaction(IDB_CONFIG.storeName, "readwrite");
+    const store = tx.objectStore(IDB_CONFIG.storeName);
+    const req = store.put(value, key);
+    req.addEventListener("success", () => resolve());
+    req.addEventListener("error", () => reject(req.error || new Error(`Failed saving ${key}`)));
+  }));
+}
+
+function idbDelete(key) {
+  return openIdb().then((db) => new Promise((resolve, reject) => {
+    const tx = db.transaction(IDB_CONFIG.storeName, "readwrite");
+    const store = tx.objectStore(IDB_CONFIG.storeName);
+    const req = store.delete(key);
+    req.addEventListener("success", () => resolve());
+    req.addEventListener("error", () => reject(req.error || new Error(`Failed deleting ${key}`)));
+  }));
+}
+
+function safeJsonParse(raw, fallback) {
+  if (raw === null || raw === undefined || raw === "") return fallback;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return fallback;
+  }
+}
 
 function createId() {
   if (window.crypto && typeof window.crypto.randomUUID === "function") {
@@ -109,16 +170,137 @@ function createDraft() {
   };
 }
 
-function loadDraft() {
-  const stored = localStorage.getItem(STORAGE_KEYS.draft);
-  if (!stored) return createDraft();
-  const saved = JSON.parse(stored);
+function normalizeDraft(rawDraft) {
+  if (!rawDraft || typeof rawDraft !== "object") return createDraft();
+  const normalizedAnswers = {};
+  Object.entries(rawDraft.answers || {}).forEach(([key, ans]) => {
+    if (!ans || typeof ans !== "object") return;
+    const photos = Array.isArray(ans.photos)
+      ? ans.photos.filter(Boolean)
+      : (ans.photo ? [ans.photo] : []);
+    normalizedAnswers[key] = {
+      ...ans,
+      photos,
+      photo: photos[0] || ""
+    };
+  });
+  const normalizedIssues = (Array.isArray(rawDraft.issues) ? rawDraft.issues : []).map((issue) => {
+    const photos = Array.isArray(issue.photos)
+      ? issue.photos.filter(Boolean)
+      : (issue.imageUrl ? [issue.imageUrl] : []);
+    return {
+      ...issue,
+      photos,
+      imageUrl: photos[0] || ""
+    };
+  });
   return {
     ...createDraft(),
-    ...saved,
-    answers: saved.answers || {},
-    issues: Array.isArray(saved.issues) ? saved.issues : []
+    ...rawDraft,
+    answers: normalizedAnswers,
+    issues: normalizedIssues
   };
+}
+
+async function initStorage() {
+  const defaultSettings = {
+    areaManager: "Johann Janse van Rensburg",
+    reportBrand: "PnP Clothing"
+  };
+
+  let migrated = false;
+  let lsVisits = null;
+  let lsActions = null;
+  let lsDraft = null;
+  let lsSettings = null;
+
+  try {
+    lsVisits = safeJsonParse(localStorage.getItem(STORAGE_KEYS.visits), null);
+    lsActions = safeJsonParse(localStorage.getItem(STORAGE_KEYS.actions), null);
+    lsDraft = safeJsonParse(localStorage.getItem(STORAGE_KEYS.draft), null);
+    lsSettings = safeJsonParse(localStorage.getItem(STORAGE_KEYS.settings), null);
+  } catch {
+    // Ignore localStorage read issues
+  }
+
+  try {
+    const [dbVisits, dbActions, dbDraft, dbSettings] = await Promise.all([
+      idbGet(STORAGE_KEYS.visits),
+      idbGet(STORAGE_KEYS.actions),
+      idbGet(STORAGE_KEYS.draft),
+      idbGet(STORAGE_KEYS.settings)
+    ]);
+
+    state.visits = Array.isArray(dbVisits)
+      ? dbVisits
+      : (Array.isArray(lsVisits) ? lsVisits : []);
+    state.actions = Array.isArray(dbActions)
+      ? dbActions
+      : (Array.isArray(lsActions) ? lsActions : []);
+    state.draft = normalizeDraft(dbDraft || lsDraft);
+    state.settings = { ...defaultSettings, ...(lsSettings || {}), ...(dbSettings || {}) };
+
+    if (!Array.isArray(dbVisits) && Array.isArray(lsVisits)) {
+      await idbSet(STORAGE_KEYS.visits, state.visits);
+      migrated = true;
+    }
+    if (!Array.isArray(dbActions) && Array.isArray(lsActions)) {
+      await idbSet(STORAGE_KEYS.actions, state.actions);
+      migrated = true;
+    }
+    if (!dbDraft && lsDraft) {
+      await idbSet(STORAGE_KEYS.draft, state.draft);
+      migrated = true;
+    }
+    if (!dbSettings && lsSettings) {
+      await idbSet(STORAGE_KEYS.settings, state.settings);
+    }
+
+    if (migrated) {
+      try {
+        localStorage.removeItem(STORAGE_KEYS.visits);
+        localStorage.removeItem(STORAGE_KEYS.actions);
+        localStorage.removeItem(STORAGE_KEYS.draft);
+      } catch {
+        // Ignore cleanup errors
+      }
+    }
+  } catch {
+    state.visits = Array.isArray(lsVisits) ? lsVisits : [];
+    state.actions = Array.isArray(lsActions) ? lsActions : [];
+    state.draft = normalizeDraft(lsDraft);
+    state.settings = { ...defaultSettings, ...(lsSettings || {}) };
+  }
+}
+
+function persistVisits(nextVisits) {
+  state.visits = nextVisits;
+  return idbSet(STORAGE_KEYS.visits, nextVisits);
+}
+
+function persistActions(nextActions) {
+  state.actions = nextActions;
+  return idbSet(STORAGE_KEYS.actions, nextActions);
+}
+
+function persistDraft(nextDraft) {
+  state.draft = nextDraft;
+  return idbSet(STORAGE_KEYS.draft, nextDraft);
+}
+
+function clearPersistedDraft() {
+  state.draft = createDraft();
+  return idbDelete(STORAGE_KEYS.draft);
+}
+
+function persistSettings(nextSettings) {
+  state.settings = nextSettings;
+  try {
+    localStorage.setItem(STORAGE_KEYS.settings, JSON.stringify(nextSettings));
+  } catch {
+    // Ignore localStorage quota
+  }
+  return idbSet(STORAGE_KEYS.settings, nextSettings).catch(() => {});
 }
 
 function escapeHtml(value) {
@@ -138,25 +320,23 @@ function showStatus(message, isError = false) {
   statusMessage.hidden = !message;
 }
 
-function readList(key) {
-  const value = DB.get(key, []);
-  if (!Array.isArray(value)) {
-    throw new Error(`Saved ${key} data is not in the expected format.`);
-  }
-  return value;
-}
-
 function actions() {
-  return readList(STORAGE_KEYS.actions);
+  return state.actions;
 }
 
 function visits() {
-  return readList(STORAGE_KEYS.visits);
+  return state.visits;
+}
+
+function getDraft() {
+  if (!state.draft) state.draft = createDraft();
+  return state.draft;
 }
 
 function badge() {
   const openCount = actions().filter((action) => action.status !== "Closed").length;
-  $("#actionBadge").textContent = String(openCount);
+  const el = $("#actionBadge");
+  if (el) el.textContent = String(openCount);
 }
 
 function toggleSidebar(forceOpen) {
@@ -269,10 +449,11 @@ function dashboard() {
 }
 
 function visit() {
+  const currentDraft = getDraft();
   const savedSettings = getSettings();
   const knownStores = getKnownStores();
-  const draftStoreCode = (draft.storeCode || "").trim().toLowerCase();
-  const draftStoreName = (draft.storeName || "").trim().toLowerCase();
+  const draftStoreCode = (currentDraft.storeCode || "").trim().toLowerCase();
+  const draftStoreName = (currentDraft.storeName || "").trim().toLowerCase();
   const savedStoreIndex = knownStores.findIndex((store) => draftStoreCode
     ? store.storeCode.trim().toLowerCase() === draftStoreCode
     : draftStoreName && store.storeName.trim().toLowerCase() === draftStoreName);
@@ -299,17 +480,17 @@ function visit() {
         ${knownStores.map((store, index) => `<option value="${index}" ${selectedStore === String(index) ? "selected" : ""}>${escapeHtml(store.storeName)} (${escapeHtml(store.storeCode || "No code")})</option>`).join("")}
         <option value="new" ${selectedStore === "new" ? "selected" : ""}>+ Add a new store</option>
       </select></div>
-      <div class="field" id="storeNameField" ${selectedStore === "new" ? "" : "hidden"}><label for="storeName">STORE NAME *</label><input id="storeName" value="${escapeHtml(savedStore?.storeName || draft.storeName)}" placeholder="Store name"></div>
-      <div class="field" id="storeCodeField" ${selectedStore === "new" ? "" : "hidden"}><label for="storeCode">STORE CODE *</label><input id="storeCode" value="${escapeHtml(savedStore?.storeCode || draft.storeCode)}" placeholder="Store code"></div>
-      <div class="field"><label for="manager">STORE MANAGER</label><input id="manager" value="${escapeHtml(draft.manager || savedStore?.manager)}" placeholder="Store manager"></div>
-      <div class="field"><label for="areaManager">AREA MANAGER</label><input id="areaManager" value="${escapeHtml(draft.areaManager || savedSettings.areaManager)}"></div>
-      <div class="field"><label for="visitDate">VISIT DATE *</label><input id="visitDate" type="date" value="${escapeHtml(draft.date)}"></div>
+      <div class="field" id="storeNameField" ${selectedStore === "new" ? "" : "hidden"}><label for="storeName">STORE NAME *</label><input id="storeName" value="${escapeHtml(savedStore?.storeName || currentDraft.storeName)}" placeholder="Store name"></div>
+      <div class="field" id="storeCodeField" ${selectedStore === "new" ? "" : "hidden"}><label for="storeCode">STORE CODE *</label><input id="storeCode" value="${escapeHtml(savedStore?.storeCode || currentDraft.storeCode)}" placeholder="Store code"></div>
+      <div class="field"><label for="manager">STORE MANAGER</label><input id="manager" value="${escapeHtml(currentDraft.manager || savedStore?.manager)}" placeholder="Store manager"></div>
+      <div class="field"><label for="areaManager">AREA MANAGER</label><input id="areaManager" value="${escapeHtml(currentDraft.areaManager || savedSettings.areaManager)}"></div>
+      <div class="field"><label for="visitDate">VISIT DATE *</label><input id="visitDate" type="date" value="${escapeHtml(currentDraft.date)}"></div>
       <div class="field"><label for="visitType">VISIT TYPE</label><select id="visitType">
         ${["Routine visit", "Follow-up visit", "Peak trade visit", "Stocktake follow-up", "Regional action follow-up"].map((type) =>
-    `<option ${draft.visitType === type ? "selected" : ""}>${type}</option>`).join("")}
+    `<option ${currentDraft.visitType === type ? "selected" : ""}>${type}</option>`).join("")}
       </select></div>
       <div class="field visitNotesField"><label for="focus">GENERAL NOTES (OPTIONAL)</label>
-        <textarea id="focus" rows="2" placeholder="Visit focus and notes">${escapeHtml(draft.focus)}</textarea>
+        <textarea id="focus" rows="2" placeholder="Visit focus and notes">${escapeHtml(currentDraft.focus)}</textarea>
       </div>
     </div>
   </div>
@@ -319,22 +500,40 @@ function visit() {
   renderAudit();
 }
 
-function renderIssueCards(issues) {
-  if (!issues.length) return '<div class="empty">No issues added. Add a note or photo above.</div>';
-  return issues.map((issue) => `<article class="issueCard">
-    ${issue.imageUrl ? `<img class="issueImage" src="${issue.imageUrl}" alt="Photo attached to issue">` : '<div class="issueImage issuePlaceholder" aria-hidden="true">!</div>'}
-    <div class="issueCopy"><strong>${escapeHtml(issue.comment || "Photo added; no comment.")}</strong>
-      <small>${escapeHtml(new Date(issue.createdAt).toLocaleString())}</small></div>
-    <button class="danger" type="button" data-remove-issue="${escapeHtml(issue.id)}" aria-label="Remove issue">Remove</button>
-  </article>`).join("");
+function getIssuePhotos(issue) {
+  if (Array.isArray(issue.photos) && issue.photos.length) return issue.photos;
+  return issue.imageUrl ? [issue.imageUrl] : [];
 }
 
-function getFlaggedStandards(answers = draft.answers) {
+function getAnswerPhotos(answer) {
+  if (!answer) return [];
+  if (Array.isArray(answer.photos) && answer.photos.length) return answer.photos;
+  return answer.photo ? [answer.photo] : [];
+}
+
+function renderIssueCards(issues) {
+  if (!issues.length) return '<div class="empty">No issues added. Add a note or photo above.</div>';
+  return issues.map((issue) => {
+    const photos = getIssuePhotos(issue);
+    return `<article class="issueCard">
+      ${photos.length
+    ? `<img class="issueImage" src="${photos[0]}" alt="Photo attached to issue">`
+    : '<div class="issueImage issuePlaceholder" aria-hidden="true">!</div>'}
+      <div class="issueCopy"><strong>${escapeHtml(issue.comment || "Photo added; no comment.")}</strong>
+        <small>${escapeHtml(new Date(issue.createdAt).toLocaleString())}${photos.length > 1 ? ` · ${photos.length} photos` : ""}</small>
+      </div>
+      <button class="danger" type="button" data-remove-issue="${escapeHtml(issue.id)}" aria-label="Remove issue">Remove</button>
+    </article>`;
+  }).join("");
+}
+
+function getFlaggedStandards(answers = getDraft().answers) {
   return Object.entries(answers)
     .filter(([, answer]) => ["Action Required", "Partially Compliant"].includes(answer?.result))
     .map(([key, answer]) => {
       const section = key.split("-").slice(0, -1).join("-");
       const index = Number(key.split("-").at(-1));
+      const photos = getAnswerPhotos(answer);
       return {
         key,
         section,
@@ -346,14 +545,15 @@ function getFlaggedStandards(answers = draft.answers) {
         owner: answer.owner || "Store Manager",
         priority: answer.priority || "Medium",
         dueDate: answer.dueDate || "",
-        hasPhoto: Boolean(answer.photo)
+        hasPhoto: photos.length > 0
       };
     });
 }
 
 function renderAudit() {
+  const currentDraft = getDraft();
   const audit = $("#audit");
-  const summaryBadgeCount = getFlaggedStandards().length + (draft.issues?.length || 0);
+  const summaryBadgeCount = getFlaggedStandards(currentDraft.answers).length + (currentDraft.issues?.length || 0);
   const tabs = [
     ...Object.entries(standards).map(([name, items]) => [name, items.length]),
     ["Summary", summaryBadgeCount]
@@ -366,13 +566,15 @@ function renderAudit() {
 }
 
 function renderStandardWorkspace(section) {
+  const currentDraft = getDraft();
   const items = standards[section];
   if (!items) return "";
   activeStandardIndex = Math.min(activeStandardIndex, items.length - 1);
   const selectedKey = `${section}-${activeStandardIndex}`;
-  const selected = draft.answers[selectedKey] || {};
+  const selected = currentDraft.answers[selectedKey] || {};
+  const selectedPhotos = getAnswerPhotos(selected);
   const list = items.map((item, index) => {
-    const answer = draft.answers[`${section}-${index}`] || {};
+    const answer = currentDraft.answers[`${section}-${index}`] || {};
     const color = answer.result === "Compliant" ? "green" :
       answer.result === "Action Required" ? "red" :
         answer.result === "Partially Compliant" ? "amber" : "muted";
@@ -402,10 +604,12 @@ function renderStandardWorkspace(section) {
         <div class="field"><label for="observation-${safe(selectedKey)}">OBSERVATION / COMMENT</label>
           <textarea id="observation-${safe(selectedKey)}" data-f="observation" rows="3" placeholder="Describe what you observed">${escapeHtml(selected.observation)}</textarea>
         </div>
-        <div class="field"><label>PHOTO (OPTIONAL)</label>
-          <label class="photoUpload"><input type="file" data-photo-key="${escapeHtml(selectedKey)}" accept="image/*" capture="environment">
-            <span>Upload or capture photo</span></label>
-          ${selected.photo ? `<img class="photoPreview" src="${selected.photo}" alt="Evidence photo">` : ""}
+        <div class="field"><label>PHOTOS (OPTIONAL)</label>
+          <label class="photoUpload"><input type="file" data-photo-key="${escapeHtml(selectedKey)}" accept="image/*" multiple>
+            <span>Upload or take photos</span></label>
+          <div class="photoPreviewList">
+            ${selectedPhotos.map((src) => `<img class="photoPreview" src="${src}" alt="Evidence photo">`).join("")}
+          </div>
         </div>
       </div>
       <div class="correctionPanel ${["Partially Compliant", "Action Required"].includes(selected.result) ? "show" : ""}">
@@ -427,29 +631,30 @@ function renderStandardWorkspace(section) {
   </div>`;
 }
 
-function sectionScore(section, answers = draft.answers) {
+function sectionScore(section, answers = getDraft().answers) {
   const keys = standards[section].map((_, index) => `${section}-${index}`);
   return score(keys, answers);
 }
 
 function renderAuditSummary() {
+  const currentDraft = getDraft();
   const allStandardKeys = Object.entries(standards)
     .flatMap(([section, items]) => items.map((_, index) => `${section}-${index}`));
   const totalStandards = allStandardKeys.length;
-  const ratedCount = allStandardKeys.filter((key) => Boolean(draft.answers[key]?.result)).length;
-  const flagged = getFlaggedStandards(draft.answers);
-  const opScore = operationalScore();
-  const leadScore = leadershipScore();
+  const ratedCount = allStandardKeys.filter((key) => Boolean(currentDraft.answers[key]?.result)).length;
+  const flagged = getFlaggedStandards(currentDraft.answers);
+  const opScore = operationalScore(currentDraft.answers);
+  const leadScore = leadershipScore(currentDraft.answers);
 
   const sectionBreakdown = Object.entries(standards).map(([section, items]) => {
     const sectionKeys = items.map((_, index) => `${section}-${index}`);
-    const completed = sectionKeys.filter((key) => Boolean(draft.answers[key]?.result)).length;
+    const completed = sectionKeys.filter((key) => Boolean(currentDraft.answers[key]?.result)).length;
     const scoredCount = sectionKeys.filter((key) =>
-      ["Compliant", "Partially Compliant", "Action Required"].includes(draft.answers[key]?.result)
+      ["Compliant", "Partially Compliant", "Action Required"].includes(currentDraft.answers[key]?.result)
     ).length;
-    const pct = sectionScore(section);
+    const pct = sectionScore(section, currentDraft.answers);
     const actionCount = sectionKeys.filter((key) =>
-      ["Action Required", "Partially Compliant"].includes(draft.answers[key]?.result)
+      ["Action Required", "Partially Compliant"].includes(currentDraft.answers[key]?.result)
     ).length;
     const scorePillClass = !scoredCount ? "neutral" : pct >= 80 ? "closed" : pct >= 60 ? "amber" : "open";
     return `<div class="summarySectionRow">
@@ -483,7 +688,7 @@ function renderAuditSummary() {
         <div class="metric"><small>OPERATIONAL</small><strong>${opScore}%</strong></div>
         <div class="metric"><small>LEADERSHIP</small><strong>${leadScore}%</strong></div>
         <div class="metric"><small>FLAGGED ITEMS</small><strong>${flagged.length}</strong></div>
-        <div class="metric"><small>VISIT ISSUES</small><strong>${draft.issues.length}</strong></div>
+        <div class="metric"><small>VISIT ISSUES</small><strong>${currentDraft.issues.length}</strong></div>
       </div>
       <div class="summarySectionList">${sectionBreakdown}</div>
       <div class="summaryFlaggedBlock">
@@ -493,14 +698,14 @@ function renderAuditSummary() {
     </section>
     <section class="card summaryIssues">
       <div class="sectionTitle"><h2>Issues &amp; Notes</h2>
-        <span class="pill amber">${draft.issues.length} ${draft.issues.length === 1 ? "issue" : "issues"}</span></div>
-      <p class="muted">Add an issue note, a photo, or both. Issues are added to the Action Tracker when the visit is completed.</p>
+        <span class="pill amber">${currentDraft.issues.length} ${currentDraft.issues.length === 1 ? "issue" : "issues"}</span></div>
+      <p class="muted">Add an issue note, photos, or both. Issues are added to the Action Tracker when the visit is completed.</p>
       <form id="issueForm" class="issueForm">
         <div class="field"><label for="issueComment">ISSUE NOTE</label><textarea id="issueComment" rows="2" placeholder="What needs follow-up?"></textarea></div>
-        <div class="field"><label for="issuePhoto">PHOTO</label><input id="issuePhoto" type="file" accept="image/*" capture="environment"></div>
+        <div class="field"><label for="issuePhoto">PHOTOS</label><input id="issuePhoto" type="file" accept="image/*" multiple></div>
         <button class="secondary" type="submit">+ Add Issue</button>
       </form>
-      <div class="issueList" id="issueList">${renderIssueCards(draft.issues)}</div>
+      <div class="issueList" id="issueList">${renderIssueCards(currentDraft.issues)}</div>
     </section>
   </div>`;
 }
@@ -512,6 +717,7 @@ function statusClass(result) {
 }
 
 function renderActionPanel() {
+  const currentDraft = getDraft();
   const allActions = actions();
   const openActions = allActions.filter((action) => action.status !== "Closed");
   const today = new Date().toISOString().slice(0, 10);
@@ -536,13 +742,13 @@ function renderActionPanel() {
     </div>
     <form class="addActionForm" id="addActionForm" hidden>
       <div class="formGrid">
-        <div class="field"><label>STORE</label><input name="store" value="${escapeHtml(draft.storeName && draft.storeCode ? `${draft.storeCode} ${draft.storeName}` : "")}" required></div>
+        <div class="field"><label>STORE</label><input name="store" value="${escapeHtml(currentDraft.storeName && currentDraft.storeCode ? `${currentDraft.storeCode} ${currentDraft.storeName}` : "")}" required></div>
         <div class="field"><label>AREA</label><input name="area" value="Sales Floor" required></div>
         <div class="field"><label>ISSUE</label><input name="issue" required></div>
         <div class="field"><label>REQUIRED ACTION</label><input name="action" required></div>
         <div class="field"><label>OWNER</label><input name="owner" value="Store Manager"></div>
         <div class="field"><label>PRIORITY</label><select name="priority"><option>Medium</option><option>Low</option><option>High</option><option>Critical</option></select></div>
-        <div class="field"><label>DUE DATE</label><input name="dueDate" type="date" value="${addDaysToIsoDate(draft.date, 7)}"></div>
+        <div class="field"><label>DUE DATE</label><input name="dueDate" type="date" value="${addDaysToIsoDate(currentDraft.date, 7)}"></div>
       </div>
       <button class="primary" type="submit">Save Action</button>
     </form>
@@ -585,12 +791,15 @@ function renderReportPreview() {
     <div class="empty">Complete a visit to see its report preview here.</div>
   </section>`;
   const findings = Object.entries(latest.answers || {}).filter(([, answer]) => answer.result);
-  const issueCards = (section) => findings.filter(([key]) => key.startsWith(section)).slice(0, 3).map(([key, answer]) => `
-    <div class="previewFinding"><b>${escapeHtml(standards[key.split("-").slice(0, -1).join("-")]?.[Number(key.split("-").at(-1))] || key)}</b>
-      <span class="pill ${statusClass(answer.result)}">${escapeHtml(answer.result)}</span>
-      ${answer.observation ? `<small>${escapeHtml(answer.observation)}</small>` : ""}
-      ${answer.photo ? `<img src="${answer.photo}" alt="Finding photo">` : ""}
-    </div>`).join("") || '<p class="muted">No findings in this section.</p>';
+  const issueCards = (section) => findings.filter(([key]) => key.startsWith(section)).slice(0, 3).map(([key, answer]) => {
+    const photos = getAnswerPhotos(answer);
+    return `
+      <div class="previewFinding"><b>${escapeHtml(standards[key.split("-").slice(0, -1).join("-")]?.[Number(key.split("-").at(-1))] || key)}</b>
+        <span class="pill ${statusClass(answer.result)}">${escapeHtml(answer.result)}</span>
+        ${answer.observation ? `<small>${escapeHtml(answer.observation)}</small>` : ""}
+        ${photos[0] ? `<img src="${photos[0]}" alt="Finding photo">` : ""}
+      </div>`;
+  }).join("") || '<p class="muted">No findings in this section.</p>';
   return `<section class="card reportPreviewSection">
     <div class="panelHeading"><div><span class="stepBadge">4</span><div><h2>Example PDF Report - Store Visit Report (Preview)</h2><p>Latest completed visit · ${escapeHtml(latest.storeName)} (${escapeHtml(latest.storeCode)})</p></div></div>
       <button class="secondary" data-open-report="${escapeHtml(latest.id)}">Open full report</button></div>
@@ -625,44 +834,47 @@ function trackPhotoRead(promise) {
 }
 
 function collectVisit() {
+  const currentDraft = getDraft();
   const storeNameEl = $("#storeName");
   const storeCodeEl = $("#storeCode");
-  if (storeNameEl) draft.storeName = storeNameEl.value.trim();
-  if (storeCodeEl) draft.storeCode = storeCodeEl.value.trim();
+  if (storeNameEl) currentDraft.storeName = storeNameEl.value.trim();
+  if (storeCodeEl) currentDraft.storeCode = storeCodeEl.value.trim();
   const managerEl = $("#manager");
   const areaManagerEl = $("#areaManager");
   const visitDateEl = $("#visitDate");
   const visitTypeEl = $("#visitType");
   const focusEl = $("#focus");
-  if (managerEl) draft.manager = managerEl.value.trim();
-  if (areaManagerEl) draft.areaManager = areaManagerEl.value.trim();
-  if (visitDateEl) draft.date = visitDateEl.value;
-  if (visitTypeEl) draft.visitType = visitTypeEl.value;
-  if (focusEl) draft.focus = focusEl.value.trim();
+  if (managerEl) currentDraft.manager = managerEl.value.trim();
+  if (areaManagerEl) currentDraft.areaManager = areaManagerEl.value.trim();
+  if (visitDateEl) currentDraft.date = visitDateEl.value;
+  if (visitTypeEl) currentDraft.visitType = visitTypeEl.value;
+  if (focusEl) currentDraft.focus = focusEl.value.trim();
   const activeKey = `${activeTab}-${activeStandardIndex}`;
-  const activeAnswer = draft.answers[activeKey];
+  const activeAnswer = currentDraft.answers[activeKey];
   if (activeAnswer) {
     document.querySelectorAll("#audit [data-f]").forEach((field) => {
       activeAnswer[field.dataset.f] = field.value;
     });
   }
-  return draft;
+  return currentDraft;
 }
 
-function quietAutoSave() {
+async function quietAutoSave() {
   try {
-    collectVisit();
-    DB.set(STORAGE_KEYS.draft, draft);
+    const currentDraft = collectVisit();
+    await persistDraft(currentDraft);
     const pill = $("#draftStatusPill");
     if (pill) pill.textContent = `Draft · Saved ${new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`;
   } catch {
-    // Ignore background storage quota issues until explicit save
+    // Ignore background storage issues until explicit save
   }
 }
 
 function scheduleAutoSave() {
   window.clearTimeout(autoSaveTimer);
-  autoSaveTimer = window.setTimeout(quietAutoSave, 450);
+  autoSaveTimer = window.setTimeout(() => {
+    quietAutoSave();
+  }, 450);
 }
 
 function compressPhoto(file) {
@@ -680,7 +892,7 @@ function compressPhoto(file) {
       const image = new Image();
       image.addEventListener("error", () => reject(new Error("The selected photo could not be prepared.")));
       image.addEventListener("load", () => {
-        const maxDimension = 1280;
+        const maxDimension = 1024;
         const scale = Math.min(1, maxDimension / Math.max(image.naturalWidth, image.naturalHeight));
         const canvas = document.createElement("canvas");
         canvas.width = Math.max(1, Math.round(image.naturalWidth * scale));
@@ -693,7 +905,7 @@ function compressPhoto(file) {
         context.fillStyle = "#fff";
         context.fillRect(0, 0, canvas.width, canvas.height);
         context.drawImage(image, 0, 0, canvas.width, canvas.height);
-        resolve(canvas.toDataURL("image/jpeg", 0.78));
+        resolve(canvas.toDataURL("image/jpeg", 0.72));
       });
       image.src = reader.result;
     });
@@ -704,17 +916,17 @@ function compressPhoto(file) {
 async function saveDraft() {
   try {
     await Promise.all([...pendingPhotoReads]);
-    collectVisit();
-    DB.set(STORAGE_KEYS.draft, draft);
+    const currentDraft = collectVisit();
+    await persistDraft(currentDraft);
     const pill = $("#draftStatusPill");
     if (pill) pill.textContent = `Draft · Saved ${new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`;
     showStatus("Draft saved on this device.");
   } catch (error) {
-    showStatus(error.message || "The draft could not be saved. Check available browser storage.", true);
+    showStatus(error.message || "The draft could not be saved. Check available device storage.", true);
   }
 }
 
-function score(keys, answers = draft.answers) {
+function score(keys, answers = getDraft().answers) {
   let points = 0;
   let count = 0;
   keys.forEach((key) => {
@@ -732,48 +944,52 @@ function score(keys, answers = draft.answers) {
   return count ? Math.round((points / count) * 100) : 0;
 }
 
-function operationalScore(answers = draft.answers) {
+function operationalScore(answers = getDraft().answers) {
   const keys = OPERATIONAL_SECTIONS
     .flatMap((section) => standards[section].map((_, index) => `${section}-${index}`));
   return score(keys, answers);
 }
 
-function leadershipScore(answers = draft.answers) {
+function leadershipScore(answers = getDraft().answers) {
   const keys = LEADERSHIP_SECTIONS
     .flatMap((section) => standards[section].map((_, index) => `${section}-${index}`));
   return score(keys, answers);
 }
 
-function buildActions() {
+function buildActions(completedDraft = getDraft()) {
   const newActions = [];
-  Object.entries(draft.answers).forEach(([key, answer]) => {
+  Object.entries(completedDraft.answers || {}).forEach(([key, answer]) => {
     if (!["Partially Compliant", "Action Required"].includes(answer.result)) return;
+    const photos = getAnswerPhotos(answer);
     newActions.push({
-      id: `${draft.id}-standard-${safe(key)}`,
-      visitId: draft.id,
-      store: `${draft.storeName} ${draft.storeCode}`,
+      id: `${completedDraft.id}-standard-${safe(key)}`,
+      visitId: completedDraft.id,
+      store: `${completedDraft.storeName} ${completedDraft.storeCode}`,
       area: key.split("-").slice(0, -1).join("-"),
       issue: answer.observation || key,
       action: answer.action || "Correct standard",
       owner: answer.owner || "Store Manager",
       priority: answer.priority || "Medium",
-      dueDate: answer.dueDate || addDaysToIsoDate(draft.date, 7),
-      photo: answer.photo || "",
+      dueDate: answer.dueDate || addDaysToIsoDate(completedDraft.date, 7),
+      photo: photos[0] || "",
+      photos,
       status: "Open"
     });
   });
-  draft.issues.forEach((issue) => {
+  (completedDraft.issues || []).forEach((issue) => {
+    const photos = getIssuePhotos(issue);
     newActions.push({
-      id: `${draft.id}-issue-${issue.id}`,
-      visitId: draft.id,
-      store: `${draft.storeName} ${draft.storeCode}`,
+      id: `${completedDraft.id}-issue-${issue.id}`,
+      visitId: completedDraft.id,
+      store: `${completedDraft.storeName} ${completedDraft.storeCode}`,
       area: "Visit Issue",
       issue: issue.comment || "Photo added; no comment.",
       action: "Review and resolve the visit issue",
       owner: "Store Manager",
       priority: "Medium",
-      dueDate: addDaysToIsoDate(draft.date, 7),
-      photo: issue.imageUrl || "",
+      dueDate: addDaysToIsoDate(completedDraft.date, 7),
+      photo: photos[0] || "",
+      photos,
       status: "Open"
     });
   });
@@ -783,30 +999,34 @@ function buildActions() {
 async function completeVisit() {
   try {
     await Promise.all([...pendingPhotoReads]);
-    collectVisit();
-    if (!draft.storeName || !draft.storeCode) {
+    const currentDraft = collectVisit();
+    if (!currentDraft.storeName || !currentDraft.storeCode) {
       showStatus("Store name and store code are required before completing a visit.", true);
-      $("#storeName").focus();
+      $("#storeName")?.focus();
       return;
     }
-    draft.operational = operationalScore();
-    draft.leadership = leadershipScore();
-    draft.completedAt = new Date().toISOString();
-    const savedVisits = visits();
-    const visitIndex = savedVisits.findIndex((item) => item.id === draft.id);
-    if (visitIndex >= 0) savedVisits[visitIndex] = { ...draft };
-    else savedVisits.push({ ...draft });
-    const savedActions = actions();
+    const completed = {
+      ...currentDraft,
+      operational: operationalScore(currentDraft.answers),
+      leadership: leadershipScore(currentDraft.answers),
+      completedAt: new Date().toISOString()
+    };
+    const savedVisits = [...visits()];
+    const visitIndex = savedVisits.findIndex((item) => item.id === completed.id);
+    if (visitIndex >= 0) savedVisits[visitIndex] = completed;
+    else savedVisits.push(completed);
+
+    const savedActions = [...actions()];
     const actionIds = new Set(savedActions.map((action) => action.id));
-    buildActions().forEach((action) => {
+    buildActions(completed).forEach((action) => {
       if (!actionIds.has(action.id)) savedActions.push(action);
     });
-    DB.set(STORAGE_KEYS.visits, savedVisits);
-    DB.set(STORAGE_KEYS.actions, savedActions);
-    DB.remove(STORAGE_KEYS.draft);
+
+    await persistVisits(savedVisits);
+    await persistActions(savedActions);
+    await clearPersistedDraft();
+
     badge();
-    const completed = { ...draft };
-    draft = createDraft();
     activeTab = "Sales Floor";
     activeStandardIndex = 0;
     showReport(completed);
@@ -817,7 +1037,7 @@ async function completeVisit() {
       showStatus(error.message || "The visit was saved, but its PDF could not be generated. Use Print / Save PDF to try again.", true);
     }
   } catch (error) {
-    showStatus(error.message || "The visit could not be saved. Check available browser storage and try again.", true);
+    showStatus(error.message || "The visit could not be saved. Check available device storage and try again.", true);
   }
 }
 
@@ -873,23 +1093,20 @@ function stores() {
 }
 
 function getSettings() {
-  return DB.get(STORAGE_KEYS.settings, {
-    areaManager: "Johann Janse van Rensburg",
-    reportBrand: "PnP Clothing"
-  });
+  return state.settings;
 }
 
 function exportBackup() {
   try {
-    collectVisit();
+    const currentDraft = collectVisit();
     const payload = {
       app: "pnp-clothing-store-visits",
-      version: 1,
+      version: 2,
       exportedAt: new Date().toISOString(),
       data: {
         visits: visits(),
         actions: actions(),
-        draft,
+        draft: currentDraft,
         settings: getSettings()
       }
     };
@@ -928,7 +1145,7 @@ function importBackup(file) {
   reader.addEventListener("error", () => {
     showStatus("The selected backup file could not be read.", true);
   });
-  reader.addEventListener("load", () => {
+  reader.addEventListener("load", async () => {
     try {
       const parsed = JSON.parse(String(reader.result || ""));
       const incoming = parsed?.data || parsed;
@@ -937,27 +1154,23 @@ function importBackup(file) {
       }
       const mergedVisits = mergeById(visits(), incoming.visits);
       const mergedActions = mergeById(actions(), incoming.actions);
-      DB.set(STORAGE_KEYS.visits, mergedVisits);
-      DB.set(STORAGE_KEYS.actions, mergedActions);
+      await persistVisits(mergedVisits);
+      await persistActions(mergedActions);
 
       if (incoming.settings && typeof incoming.settings === "object") {
-        DB.set(STORAGE_KEYS.settings, { ...getSettings(), ...incoming.settings });
+        await persistSettings({ ...getSettings(), ...incoming.settings });
       }
+      const currentDraft = getDraft();
       if (incoming.draft && typeof incoming.draft === "object") {
         const hasCurrentWork = Boolean(
-          draft.storeName ||
-          draft.storeCode ||
-          Object.keys(draft.answers || {}).length ||
-          (draft.issues || []).length
+          currentDraft.storeName ||
+          currentDraft.storeCode ||
+          Object.keys(currentDraft.answers || {}).length ||
+          (currentDraft.issues || []).length
         );
         if (!hasCurrentWork) {
-          draft = {
-            ...createDraft(),
-            ...incoming.draft,
-            answers: incoming.draft.answers || {},
-            issues: Array.isArray(incoming.draft.issues) ? incoming.draft.issues : []
-          };
-          DB.set(STORAGE_KEYS.draft, draft);
+          const restoredDraft = normalizeDraft(incoming.draft);
+          await persistDraft(restoredDraft);
         }
       }
       badge();
@@ -1012,13 +1225,14 @@ function renderReportFindingsGroup(entries, allowedSections, emptyMessage) {
   return filtered.map(([key, answer]) => {
     const section = key.split("-").slice(0, -1).join("-");
     const index = Number(key.split("-").at(-1));
+    const photos = getAnswerPhotos(answer);
     return `<div class="standard reportStandard">
       <div><h3>${escapeHtml(section)}: ${escapeHtml(standards[section]?.[index] || key)}</h3>
         <p><b>Result:</b> ${escapeHtml(answer.result || "Not recorded")}</p>
         ${answer.observation ? `<p><b>Observation:</b> ${escapeHtml(answer.observation)}</p>` : ""}
         ${answer.action ? `<p><b>Required:</b> ${escapeHtml(answer.action)}</p>` : ""}
       </div>
-      ${answer.photo ? `<img class="reportPhoto" src="${answer.photo}" alt="Audit evidence photo">` : ""}
+      <div>${photos.map((src) => `<img class="reportPhoto" src="${src}" alt="Audit evidence photo">`).join("")}</div>
     </div>`;
   }).join("");
 }
@@ -1058,10 +1272,13 @@ function showReport(item, isDraft = false) {
   <div class="card"><div class="sectionTitle"><h2>Leadership &amp; Culture Standards (${Number(item.leadership || 0)}%)</h2></div>
     ${renderReportFindingsGroup(answerEntries, LEADERSHIP_SECTIONS, "No leadership & culture standards were recorded.")}</div>
   <div class="card"><div class="sectionTitle"><h2>Issues &amp; Notes</h2></div>
-    ${item.issues?.length ? item.issues.map((issue) => `<div class="issueCard">
-      ${issue.imageUrl ? `<img class="issueImage" src="${issue.imageUrl}" alt="Issue photo">` : '<div class="issueImage issuePlaceholder">!</div>'}
-      <div class="issueCopy">${escapeHtml(issue.comment || "Photo added; no comment.")}</div>
-    </div>`).join("") : '<div class="empty">No issues or follow-up actions were recorded.</div>'}
+    ${item.issues?.length ? item.issues.map((issue) => {
+    const photos = getIssuePhotos(issue);
+    return `<div class="issueCard">
+        ${photos[0] ? `<img class="issueImage" src="${photos[0]}" alt="Issue photo">` : '<div class="issueImage issuePlaceholder">!</div>'}
+        <div class="issueCopy">${escapeHtml(issue.comment || "Photo added; no comment.")}${photos.length > 1 ? `<small>${photos.length} photos attached</small>` : ""}</div>
+      </div>`;
+  }).join("") : '<div class="empty">No issues or follow-up actions were recorded.</div>'}
   </div>
   ${item.focus ? `<div class="note"><b>Management focus:</b> ${escapeHtml(item.focus)}</div>` : ""}
   <div class="footerActions noPrint">${isDraft
@@ -1300,12 +1517,14 @@ async function downloadReport(item) {
     muted
   );
 
-  const reportItems = answerEntries
-    .filter(([, answer]) => ["Partially Compliant", "Action Required"].includes(answer.result) || answer.observation || answer.photo)
-    .map(([key, answer]) => {
+  const reportItems = [];
+  answerEntries
+    .filter(([, answer]) => ["Partially Compliant", "Action Required"].includes(answer.result) || answer.observation || getAnswerPhotos(answer).length)
+    .forEach(([key, answer]) => {
       const section = key.split("-").slice(0, -1).join("-");
       const index = Number(key.split("-").at(-1));
-      return {
+      const photos = getAnswerPhotos(answer);
+      reportItems.push({
         title: `${section}: ${standards[section]?.[index] || key}`,
         result: answer.result,
         observation: answer.observation,
@@ -1313,14 +1532,32 @@ async function downloadReport(item) {
         owner: answer.owner || "Store Manager",
         priority: answer.priority || "Medium",
         dueDate: answer.dueDate,
-        imageUrl: answer.photo
-      };
-    })
-    .concat((item.issues || []).map((issue) => ({
+        imageUrl: photos[0] || ""
+      });
+      photos.slice(1).forEach((extraPhoto, pIdx) => {
+        reportItems.push({
+          title: `${section}: ${standards[section]?.[index] || key} (Photo ${pIdx + 2})`,
+          observation: answer.observation ? `Additional photo for: ${answer.observation}` : "Additional evidence photo",
+          imageUrl: extraPhoto
+        });
+      });
+    });
+
+  (item.issues || []).forEach((issue) => {
+    const photos = getIssuePhotos(issue);
+    reportItems.push({
       title: "Visit Issue",
       observation: issue.comment || "Photo added; no comment.",
-      imageUrl: issue.imageUrl
-    })));
+      imageUrl: photos[0] || ""
+    });
+    photos.slice(1).forEach((extraPhoto, pIdx) => {
+      reportItems.push({
+        title: `Visit Issue (Photo ${pIdx + 2})`,
+        observation: issue.comment || "Additional issue photo",
+        imageUrl: extraPhoto
+      });
+    });
+  });
 
   y += 2;
   y = ensureReportSpace(pdf, y, 20, pageHeight, margin, storeName);
@@ -1442,34 +1679,42 @@ async function downloadReport(item) {
   window.setTimeout(() => URL.revokeObjectURL(reportUrl), 60000);
 }
 
-function setStatus(id, status) {
-  const allActions = actions();
+async function setStatus(id, status) {
+  const allActions = [...actions()];
   const action = allActions.find((item) => item.id === id);
   if (!action) throw new Error("That action could not be found.");
   action.status = status;
-  DB.set(STORAGE_KEYS.actions, allActions);
+  await persistActions(allActions);
   badge();
 }
 
 function addIssueFromForm(form) {
+  const currentDraft = getDraft();
   const comment = $("#issueComment", form).value.trim();
-  const file = $("#issuePhoto", form).files[0];
-  if (!comment && !file) {
-    showStatus("Add a comment or choose a photo before adding an issue.", true);
+  const files = [...($("#issuePhoto", form).files || [])];
+  if (!comment && !files.length) {
+    showStatus("Add a comment or choose photos before adding an issue.", true);
     return;
   }
-  const saveIssue = (imageUrl) => {
-    draft.issues.push({ id: createId(), comment, imageUrl, createdAt: new Date().toISOString() });
+  const saveIssue = async (photos) => {
+    currentDraft.issues.push({
+      id: createId(),
+      comment,
+      photos,
+      imageUrl: photos[0] || "",
+      createdAt: new Date().toISOString()
+    });
     form.reset();
-    quietAutoSave();
+    await quietAutoSave();
     renderAudit();
     showStatus("");
   };
-  if (!file) {
-    saveIssue("");
+  if (!files.length) {
+    saveIssue([]);
     return;
   }
-  trackPhotoRead(compressPhoto(file)).then(saveIssue)
+  trackPhotoRead(Promise.all(files.map((f) => compressPhoto(f))))
+    .then(saveIssue)
     .catch((error) => showStatus(error.message, true));
 }
 
@@ -1519,14 +1764,15 @@ document.addEventListener("click", (event) => {
   }
   const resultButton = target.closest("[data-result-key]");
   if (resultButton) {
+    const currentDraft = getDraft();
     const key = resultButton.dataset.resultKey;
     const val = resultButton.dataset.resultValue;
-    draft.answers[key] = draft.answers[key] || {};
-    draft.answers[key].result = val;
+    currentDraft.answers[key] = currentDraft.answers[key] || {};
+    currentDraft.answers[key].result = val;
     if (["Action Required", "Partially Compliant"].includes(val)) {
-      if (!draft.answers[key].owner) draft.answers[key].owner = "Store Manager";
-      if (!draft.answers[key].priority) draft.answers[key].priority = val === "Action Required" ? "High" : "Medium";
-      if (!draft.answers[key].dueDate) draft.answers[key].dueDate = addDaysToIsoDate(draft.date, 7);
+      if (!currentDraft.answers[key].owner) currentDraft.answers[key].owner = "Store Manager";
+      if (!currentDraft.answers[key].priority) currentDraft.answers[key].priority = val === "Action Required" ? "High" : "Medium";
+      if (!currentDraft.answers[key].dueDate) currentDraft.answers[key].dueDate = addDaysToIsoDate(currentDraft.date, 7);
     }
     quietAutoSave();
     renderAudit();
@@ -1552,8 +1798,12 @@ document.addEventListener("click", (event) => {
   }
   if (target.closest("[data-preview-draft]")) {
     try {
-      collectVisit();
-      showReport({ ...draft, operational: operationalScore(), leadership: leadershipScore() }, true);
+      const currentDraft = collectVisit();
+      showReport({
+        ...currentDraft,
+        operational: operationalScore(currentDraft.answers),
+        leadership: leadershipScore(currentDraft.answers)
+      }, true);
     } catch (error) {
       showStatus(error.message || "The report preview could not be opened.", true);
     }
@@ -1579,7 +1829,8 @@ document.addEventListener("click", (event) => {
   }
   const removeButton = target.closest("[data-remove-issue]");
   if (removeButton) {
-    draft.issues = draft.issues.filter((issue) => issue.id !== removeButton.dataset.removeIssue);
+    const currentDraft = getDraft();
+    currentDraft.issues = currentDraft.issues.filter((issue) => issue.id !== removeButton.dataset.removeIssue);
     quietAutoSave();
     renderAudit();
     return;
@@ -1591,59 +1842,62 @@ document.addEventListener("click", (event) => {
   }
   const downloadButton = target.closest("[data-download-report]");
   if (downloadButton) {
+    const currentDraft = getDraft();
     const item = findVisit(downloadButton.dataset.downloadReport)
-      || (draft.id === downloadButton.dataset.downloadReport ? draft : null);
+      || (currentDraft.id === downloadButton.dataset.downloadReport ? currentDraft : null);
     downloadReport(item).then(() => showStatus("Report downloaded."))
       .catch((error) => showStatus(error.message, true));
   }
 });
 
 document.addEventListener("input", (event) => {
+  const currentDraft = getDraft();
   const target = event.target;
   if (!(target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement)) return;
   if (target.matches("#storeName")) {
-    draft.storeName = target.value;
+    currentDraft.storeName = target.value;
     const match = getKnownStores().find((s) => s.storeName.toLowerCase() === target.value.trim().toLowerCase());
     if (match) {
       if (match.storeCode && !$("#storeCode").value.trim()) {
         $("#storeCode").value = match.storeCode;
-        draft.storeCode = match.storeCode;
+        currentDraft.storeCode = match.storeCode;
       }
       if (match.manager && !$("#manager").value.trim()) {
         $("#manager").value = match.manager;
-        draft.manager = match.manager;
+        currentDraft.manager = match.manager;
       }
     }
     scheduleAutoSave();
   }
   if (target.matches("#storeCode")) {
-    draft.storeCode = target.value;
+    currentDraft.storeCode = target.value;
     const match = getKnownStores().find((s) => s.storeCode.toLowerCase() === target.value.trim().toLowerCase());
     if (match) {
       if (match.storeName && !$("#storeName").value.trim()) {
         $("#storeName").value = match.storeName;
-        draft.storeName = match.storeName;
+        currentDraft.storeName = match.storeName;
       }
       if (match.manager && !$("#manager").value.trim()) {
         $("#manager").value = match.manager;
-        draft.manager = match.manager;
+        currentDraft.manager = match.manager;
       }
     }
     scheduleAutoSave();
   }
-  if (target.matches("#manager")) { draft.manager = target.value; scheduleAutoSave(); }
-  if (target.matches("#areaManager")) { draft.areaManager = target.value; scheduleAutoSave(); }
-  if (target.matches("#visitDate")) { draft.date = target.value; scheduleAutoSave(); }
-  if (target.matches("#focus")) { draft.focus = target.value; scheduleAutoSave(); }
+  if (target.matches("#manager")) { currentDraft.manager = target.value; scheduleAutoSave(); }
+  if (target.matches("#areaManager")) { currentDraft.areaManager = target.value; scheduleAutoSave(); }
+  if (target.matches("#visitDate")) { currentDraft.date = target.value; scheduleAutoSave(); }
+  if (target.matches("#focus")) { currentDraft.focus = target.value; scheduleAutoSave(); }
   if (target.matches("#audit [data-f]")) {
     const key = `${activeTab}-${activeStandardIndex}`;
-    draft.answers[key] = draft.answers[key] || {};
-    draft.answers[key][target.dataset.f] = target.value;
+    currentDraft.answers[key] = currentDraft.answers[key] || {};
+    currentDraft.answers[key][target.dataset.f] = target.value;
     scheduleAutoSave();
   }
 });
 
 document.addEventListener("change", (event) => {
+  const currentDraft = getDraft();
   const target = event.target;
   if (!(target instanceof HTMLInputElement || target instanceof HTMLSelectElement)) return;
   if (target.matches("#storeSelect")) {
@@ -1654,7 +1908,7 @@ document.addEventListener("change", (event) => {
         $("#storeName").value = "";
         $("#storeCode").value = "";
         $("#manager").value = "";
-        draft.manager = "";
+        currentDraft.manager = "";
       }
       nameField.hidden = false;
       codeField.hidden = false;
@@ -1665,7 +1919,7 @@ document.addEventListener("change", (event) => {
       $("#storeName").value = "";
       $("#storeCode").value = "";
       $("#manager").value = "";
-      draft.manager = "";
+      currentDraft.manager = "";
     } else {
       const storeIndex = Number(target.value);
       const store = getKnownStores()[storeIndex];
@@ -1678,7 +1932,7 @@ document.addEventListener("change", (event) => {
       $("#storeName").value = store.storeName;
       $("#storeCode").value = store.storeCode;
       $("#manager").value = store.manager;
-      draft.manager = store.manager;
+      currentDraft.manager = store.manager;
     }
     quietAutoSave();
     return;
@@ -1689,19 +1943,16 @@ document.addEventListener("change", (event) => {
     return;
   }
   if (target.matches("#visitType")) {
-    draft.visitType = target.value;
+    currentDraft.visitType = target.value;
     quietAutoSave();
     return;
   }
   if (target.matches("[data-action-status]")) {
-    try {
-      setStatus(target.dataset.actionStatus, target.value);
+    setStatus(target.dataset.actionStatus, target.value).then(() => {
       const panel = target.closest(".actionWorkspace");
       if (panel) panel.outerHTML = renderActionPanel();
       else actionPage();
-    } catch (error) {
-      showStatus(error.message, true);
-    }
+    }).catch((error) => showStatus(error.message, true));
     return;
   }
   if (target.matches("[data-action-filter]")) {
@@ -1716,58 +1967,65 @@ document.addEventListener("change", (event) => {
     if (panel) panel.outerHTML = renderActionPanel();
     return;
   }
-  if (target.matches("[data-photo-key]") && target.files[0]) {
+  if (target.matches("[data-photo-key]") && target.files?.length) {
     const key = target.dataset.photoKey;
-    trackPhotoRead(compressPhoto(target.files[0])).then((photo) => {
-      draft.answers[key] = draft.answers[key] || {};
-      draft.answers[key].photo = photo;
+    const files = [...target.files];
+    trackPhotoRead(Promise.all(files.map((f) => compressPhoto(f)))).then(async (newPhotos) => {
+      currentDraft.answers[key] = currentDraft.answers[key] || {};
+      const existing = getAnswerPhotos(currentDraft.answers[key]);
+      const combined = [...existing, ...newPhotos];
+      currentDraft.answers[key].photos = combined;
+      currentDraft.answers[key].photo = combined[0] || "";
       const field = target.closest(".field");
-      let preview = $(".photoPreview", field);
-      if (!preview) {
-        preview = document.createElement("img");
-        preview.className = "photoPreview";
-        preview.alt = "Evidence photo";
-        field.append(preview);
+      let previewList = $(".photoPreviewList", field);
+      if (!previewList) {
+        previewList = document.createElement("div");
+        previewList.className = "photoPreviewList";
+        field.append(previewList);
       }
-      preview.src = photo;
-      quietAutoSave();
-      showStatus("");
+      previewList.innerHTML = combined
+        .map((src) => `<img class="photoPreview" src="${src}" alt="Evidence photo">`)
+        .join("");
+      await quietAutoSave();
+      showStatus(`${newPhotos.length} photo(s) attached.`);
     }).catch((error) => showStatus(error.message, true));
   }
 });
 
 document.addEventListener("submit", (event) => {
+  const currentDraft = getDraft();
   if (event.target.id === "addActionForm") {
     event.preventDefault();
-    try {
-      const form = event.target;
-      const values = new FormData(form);
-      const newAction = {
-        id: createId(),
-        visitId: draft.id,
-        store: String(values.get("store")).trim(),
-        area: String(values.get("area")).trim(),
-        issue: String(values.get("issue")).trim(),
-        action: String(values.get("action")).trim(),
-        owner: String(values.get("owner")).trim() || "Store Manager",
-        priority: String(values.get("priority")),
-        dueDate: String(values.get("dueDate")),
-        status: "Open"
-      };
-      if (!newAction.store || !newAction.area || !newAction.issue || !newAction.action) {
-        throw new Error("Complete the store, area, issue and required action fields.");
+    (async () => {
+      try {
+        const form = event.target;
+        const values = new FormData(form);
+        const newAction = {
+          id: createId(),
+          visitId: currentDraft.id,
+          store: String(values.get("store")).trim(),
+          area: String(values.get("area")).trim(),
+          issue: String(values.get("issue")).trim(),
+          action: String(values.get("action")).trim(),
+          owner: String(values.get("owner")).trim() || "Store Manager",
+          priority: String(values.get("priority")),
+          dueDate: String(values.get("dueDate")),
+          status: "Open"
+        };
+        if (!newAction.store || !newAction.area || !newAction.issue || !newAction.action) {
+          throw new Error("Complete the store, area, issue and required action fields.");
+        }
+        const allActions = [...actions(), newAction];
+        await persistActions(allActions);
+        badge();
+        form.reset();
+        const panel = form.closest(".actionWorkspace");
+        panel.outerHTML = renderActionPanel();
+        showStatus("Action added.");
+      } catch (error) {
+        showStatus(error.message || "The action could not be saved.", true);
       }
-      const allActions = actions();
-      allActions.push(newAction);
-      DB.set(STORAGE_KEYS.actions, allActions);
-      badge();
-      form.reset();
-      const panel = form.closest(".actionWorkspace");
-      panel.outerHTML = renderActionPanel();
-      showStatus("Action added.");
-    } catch (error) {
-      showStatus(error.message || "The action could not be saved.", true);
-    }
+    })();
     return;
   }
   if (event.target.id === "issueForm") {
@@ -1777,15 +2035,17 @@ document.addEventListener("submit", (event) => {
   }
   if (event.target.id === "settingsForm") {
     event.preventDefault();
-    try {
-      DB.set(STORAGE_KEYS.settings, {
-        areaManager: $("#settingManager").value.trim(),
-        reportBrand: $("#settingBrand").value.trim() || "PnP Clothing"
-      });
-      showStatus("Settings saved.");
-    } catch (error) {
-      showStatus(error.message || "Settings could not be saved.", true);
-    }
+    (async () => {
+      try {
+        await persistSettings({
+          areaManager: $("#settingManager").value.trim(),
+          reportBrand: $("#settingBrand").value.trim() || "PnP Clothing"
+        });
+        showStatus("Settings saved.");
+      } catch (error) {
+        showStatus(error.message || "Settings could not be saved.", true);
+      }
+    })();
   }
 });
 
@@ -1800,8 +2060,12 @@ document.addEventListener("keydown", (event) => {
   if (event.key === "Escape") toggleSidebar(false);
 });
 
-window.addEventListener("pagehide", quietAutoSave);
-window.addEventListener("beforeunload", quietAutoSave);
+window.addEventListener("pagehide", () => {
+  quietAutoSave();
+});
+window.addEventListener("beforeunload", () => {
+  quietAutoSave();
+});
 
 function registerServiceWorker() {
   if (!("serviceWorker" in navigator) || location.protocol === "file:") return;
@@ -1840,12 +2104,13 @@ if ("serviceWorker" in navigator) {
   window.addEventListener("load", registerServiceWorker, { once: true });
 }
 
-try {
-  badge();
-  go("visit");
-  if (startupError) {
-    showStatus(startupError.message || "The saved draft could not be loaded.", true);
-  }
-} catch (error) {
-  showStatus(error.message || "Saved app data could not be loaded.", true);
-}
+initStorage()
+  .then(() => {
+    badge();
+    go("visit");
+  })
+  .catch((error) => {
+    badge();
+    go("visit");
+    showStatus(error.message || "Saved app data could not be loaded.", true);
+  });

@@ -1,4 +1,4 @@
-const CACHE_NAME = 'cozy-reader-v7';
+const CACHE_NAME = 'cozy-reader-v8';
 const ASSETS = [
   './',
   './index.html',
@@ -21,7 +21,6 @@ self.addEventListener('install', (event) => {
     await self.skipWaiting();
   })());
 });
-
 
 self.addEventListener('activate', (event) => {
   event.waitUntil((async () => {

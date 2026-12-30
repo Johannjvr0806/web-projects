@@ -11,8 +11,6 @@ let controlsVisible = true;
 let ttsUtterance = null;
 let isTTSPlaying = false;
 let currentSelectedCfiRange = null;
-let currentTTSVoice = '';
-let currentTTSRate = 1;
 let booksMetaSaveTimer = null;
 let shelfBackgroundUrl = null;
 const coverCache = new Map();
@@ -41,7 +39,6 @@ document.addEventListener('DOMContentLoaded', async () => {
   await loadSavedTheme();
   await loadCategories();
   await loadBooks();
-  setupTTSControls();
   setupBackupControls();
   setupFileInput();
   await setupShelfBackgroundControls();
@@ -304,6 +301,8 @@ async function processAndAddBook(file) {
     title: metadata.title || file.name.replace('.epub', ''),
     author: metadata.creator || 'Unknown Author',
     progress: 0,
+    currentPage: 0,
+    totalPages: 0,
     cfi: null,
     status: 'unread',
     category: null,
@@ -335,7 +334,7 @@ function renderBookshelf() {
   filtered.forEach(book => {
     const card = document.createElement('div');
     card.className = 'book-card';
-    
+
     let shelfOptions = `<option value="">-- Shelf --</option>`;
     customCategories.forEach(cat => {
       const safeCategory = escapeHtml(cat);
@@ -444,7 +443,7 @@ async function openBook(id) {
 
   if (currentEpub) currentEpub.destroy();
   currentEpub = ePub(arrayBuffer);
-  
+
   currentRendition = currentEpub.renderTo("viewer", {
     width: "100%",
     height: "100%",
@@ -487,6 +486,34 @@ function applyThemeToRendition() {
   currentRendition.themes.select("current");
 }
 
+function updatePageIndicator(epub, location) {
+  const pageInfo = document.getElementById('page-info');
+  const progressBar = document.getElementById('progress-bar');
+  if (!pageInfo || !progressBar || !epub || !location || !location.start) return;
+
+  const totalPages = epub.locations && epub.locations.total ? epub.locations.total : 0;
+  const rawPage = epub.locations && location.start.cfi
+    ? epub.locations.locationFromCfi(location.start.cfi)
+    : location.start.location;
+  const currentPage = typeof rawPage === 'number' && rawPage >= 0 ? rawPage + 1 : 0;
+
+  if (totalPages > 0 && currentPage > 0) {
+    const clampedPage = Math.min(currentPage, totalPages);
+    pageInfo.textContent = `Page ${clampedPage} of ${totalPages}`;
+    progressBar.style.width = `${Math.round((clampedPage / totalPages) * 100)}%`;
+
+    const book = books.find(item => item.id === currentBookId);
+    if (book) {
+      book.currentPage = clampedPage;
+      book.totalPages = totalPages;
+      book.progress = Math.round((clampedPage / totalPages) * 100);
+      scheduleBooksMetaSave();
+    }
+  } else {
+    pageInfo.textContent = 'Page —';
+  }
+}
+
 function setupRenditionEvents() {
   currentRendition.on("relocated", location => {
     const cfi = location.start.cfi;
@@ -495,6 +522,7 @@ function setupRenditionEvents() {
       book.cfi = cfi;
       scheduleBooksMetaSave();
     }
+    updatePageIndicator(currentEpub, location);
   });
 
   currentRendition.on("selected", (cfiRange) => {
@@ -571,77 +599,9 @@ function setupRenditionEvents() {
       runZoneAction(e.clientX);
     });
   });
-}
-  currentRendition.on("selected", (cfiRange) => {
-    currentSelectedCfiRange = cfiRange;
-  });
-
-  // NATIVE HOOK: Bypasses ePub.js proxy bugs entirely
-  currentRendition.hooks.content.register((contents) => {
-    const el = contents.document.documentElement;
-    let startX = 0;
-    let startY = 0;
-    let startTime = 0;
-    let lastTapTime = 0;
-    let lastTouchTime = 0;
-
-    el.addEventListener('touchstart', e => {
-      startX = e.changedTouches[0].clientX;
-      startY = e.changedTouches[0].clientY;
-      startTime = Date.now();
-    });
-
-    el.addEventListener('touchend', e => {
-      const endX = e.changedTouches[0].clientX;
-      const endY = e.changedTouches[0].clientY;
-      const now = Date.now();
-      const timeElapsed = now - startTime;
-      lastTouchTime = now;
-
-      // Ignore text selection swipes
-      if (Math.abs(endX - startX) > 20 || Math.abs(endY - startY) > 20 || timeElapsed > 400) return;
-
-      // Anti-Double-Tap Shield
-      if (now - lastTapTime < 150) return;
-      lastTapTime = now;
-
-      // Ignore if text is currently highlighted
-      const sel = contents.window.getSelection();
-      if (sel && sel.toString().trim().length > 0) return;
-
-      // EPUB iframes can exceed the visible reader width on tablets.
-      const width = document.getElementById('viewer').clientWidth;
-      
-      if (endX < width / 3) {
-        currentRendition.prev();
-      } else if (endX > width * 2 / 3) {
-        currentRendition.next();
-      } else {
-        toggleControls();
-      }
-      
-      e.preventDefault();
-      e.stopPropagation();
-    });
-
-    // Fallback for Desktop Mouse
-    el.addEventListener('click', e => {
-      const now = Date.now();
-      if (now - lastTouchTime < 400 || now - lastTapTime < 150) return;
-      lastTapTime = now;
-      
-      const sel = contents.window.getSelection();
-      if (sel && sel.toString().trim().length > 0) return;
-
-      const width = document.getElementById('viewer').clientWidth;
-      if (e.clientX < width / 3) currentRendition.prev();
-      else if (e.clientX > width * 2 / 3) currentRendition.next();
-      else toggleControls();
-    });
-  });
 
   loadBookLocations(currentBookId, currentEpub, currentRendition);
-
+}
 
 async function loadBookLocations(bookId, epub, rendition) {
   try {
@@ -655,15 +615,7 @@ async function loadBookLocations(bookId, epub, rendition) {
     }
 
     if (currentEpub !== epub || currentRendition !== rendition || !rendition.location) return;
-    const cfi = rendition.location.start.cfi;
-    const progress = epub.locations.percentageFromCfi(cfi);
-    const book = books.find(item => item.id === bookId);
-    if (book && progress !== null) {
-      book.progress = Math.round(progress * 100);
-      document.getElementById('progress-bar').style.width = `${book.progress}%`;
-      document.getElementById('page-info').textContent = `${book.progress}% completed`;
-      scheduleBooksMetaSave();
-    }
+    updatePageIndicator(epub, rendition.location);
   } catch (error) {
     console.error('Failed to load reading locations:', error);
   }
@@ -691,7 +643,7 @@ function toggleControls() {
   const appHeader = document.getElementById('app-header');
   const topbar = document.getElementById('reader-topbar');
   const bottombar = document.getElementById('reader-bottombar');
-  
+
   if (appHeader) appHeader.classList.toggle('hidden', !controlsVisible);
   if (topbar) topbar.classList.toggle('hidden', !controlsVisible);
   if (bottombar) bottombar.classList.toggle('hidden', !controlsVisible);
@@ -709,10 +661,10 @@ async function addBookmark() {
   const cfi = location.start.cfi;
   const now = new Date();
   const timeStr = now.toLocaleDateString() + ' ' + now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-  
+
   if (!book.bookmarks) book.bookmarks = [];
   book.bookmarks.push({ cfi, time: timeStr });
-  
+
   await saveBooksMeta();
   alert("Bookmark saved!");
   renderBookmarks();
@@ -753,9 +705,9 @@ async function addHighlightFromSelection() {
   }
 
   if (!book.highlights) book.highlights = [];
-  book.highlights.push({ 
-    cfiRange: cfiRange || currentRendition.location.start.cfi, 
-    text: text 
+  book.highlights.push({
+    cfiRange: cfiRange || currentRendition.location.start.cfi,
+    text: text
   });
 
   const savedHighlight = book.highlights[book.highlights.length - 1];
@@ -886,7 +838,7 @@ function switchView(view) {
     document.getElementById('reader-view').style.display = 'none';
     document.getElementById('nav-shelf').classList.add('active');
     document.getElementById('nav-reader').classList.remove('active');
-    
+
     controlsVisible = true;
     document.getElementById('app-header').classList.remove('hidden');
     renderBookshelf();
@@ -933,56 +885,6 @@ async function loadToc() {
   });
 }
 
-async function setupTTSControls() {
-  const voiceSelect = document.getElementById('tts-voice');
-  const rateSelect = document.getElementById('tts-rate');
-  if (!('speechSynthesis' in window)) {
-    document.querySelector('.tts-settings').hidden = true;
-    document.getElementById('tts-btn').disabled = true;
-    return;
-  }
-
-  const [savedVoice, savedRate] = await Promise.all([
-    localforage.getItem('tts_voice'),
-    localforage.getItem('tts_rate')
-  ]);
-  currentTTSVoice = savedVoice || '';
-  currentTTSRate = Number(savedRate) || 1;
-  rateSelect.value = String(currentTTSRate);
-
-  const updateVoices = () => {
-    const voices = window.speechSynthesis.getVoices();
-    const selectedVoice = currentTTSVoice;
-    voiceSelect.innerHTML = '<option value="">Device default voice</option>';
-    voices.forEach(voice => {
-      const option = document.createElement('option');
-      option.value = voice.voiceURI;
-      option.textContent = `${voice.name} (${voice.lang})`;
-      voiceSelect.appendChild(option);
-    });
-    if (voices.some(voice => voice.voiceURI === selectedVoice)) {
-      voiceSelect.value = selectedVoice;
-    } else {
-      voiceSelect.value = '';
-    }
-  };
-
-  voiceSelect.addEventListener('change', () => {
-    currentTTSVoice = voiceSelect.value;
-    localforage.setItem('tts_voice', currentTTSVoice).catch(error => {
-      console.error('Failed to save speech voice:', error);
-    });
-  });
-  rateSelect.addEventListener('change', () => {
-    currentTTSRate = Number(rateSelect.value) || 1;
-    localforage.setItem('tts_rate', currentTTSRate).catch(error => {
-      console.error('Failed to save speech rate:', error);
-    });
-  });
-  window.speechSynthesis.onvoiceschanged = updateVoices;
-  updateVoices();
-}
-
 function getVisiblePageText() {
   try {
     const location = currentRendition && currentRendition.location;
@@ -1013,11 +915,6 @@ function speakCurrentPage() {
   }
 
   ttsUtterance = new SpeechSynthesisUtterance(text);
-  ttsUtterance.rate = currentTTSRate;
-  if (currentTTSVoice) {
-    ttsUtterance.voice = window.speechSynthesis.getVoices()
-      .find(voice => voice.voiceURI === currentTTSVoice) || null;
-  }
   ttsUtterance.onend = async () => {
     if (!isTTSPlaying) return;
     if (!currentRendition || currentRendition.location.atEnd) {
@@ -1149,7 +1046,7 @@ function addSafeBook() {
 function renderReadingLog() {
   const listContainer = document.getElementById('safe-reading-list');
   const totalCount = document.getElementById('safe-total-count');
-  
+
   let readingList = [];
   try {
     const saved = localStorage.getItem('general_reading_list_safe');
@@ -1168,8 +1065,7 @@ function renderReadingLog() {
 
   let viewModeSelect = document.getElementById('log-view-mode');
   let searchInput = document.getElementById('log-search-input');
-  
-  // Inject Search Bar and View Filter if they don't exist yet
+
   if (!viewModeSelect) {
     const headerDiv = document.querySelector('#reading-log-modal .toc-header');
     if (headerDiv) {
@@ -1195,7 +1091,6 @@ function renderReadingLog() {
   const mode = viewModeSelect ? viewModeSelect.value : 'list';
   const query = searchInput ? searchInput.value.toLowerCase().trim() : '';
 
-  // Filter the list and map the original index so deletions don't delete the wrong book
   const filteredList = readingList
     .map((book, index) => ({ ...book, originalIndex: index }))
     .filter(book => {

@@ -493,17 +493,85 @@ function setupRenditionEvents() {
     const book = books.find(b => b.id === currentBookId);
     if (book) {
       book.cfi = cfi;
-      if (currentEpub.locations && currentEpub.locations.length()) {
-        const progress = currentEpub.locations.percentageFromCfi(cfi);
-        book.progress = Math.round(progress * 100);
-        document.getElementById('progress-bar').style.width = `${book.progress}%`;
-        document.getElementById('page-info').textContent = `${book.progress}% completed`;
-        if (book.progress >= 98) book.status = 'finished';
-      }
       scheduleBooksMetaSave();
     }
   });
 
+  currentRendition.on("selected", (cfiRange) => {
+    currentSelectedCfiRange = cfiRange;
+  });
+
+  currentRendition.hooks.content.register((contents) => {
+    const docEl = contents.document.documentElement;
+    if (docEl.dataset.tapHookBound === '1') return;
+    docEl.dataset.tapHookBound = '1';
+
+    let startX = 0;
+    let startY = 0;
+    let startTime = 0;
+    let lastActionTime = 0;
+    let lastTouchEndTime = 0;
+
+    const getViewerMetrics = () => {
+      const viewer = document.getElementById('viewer');
+      const rect = viewer ? viewer.getBoundingClientRect() : null;
+      const width = (rect && rect.width) || (viewer && viewer.clientWidth) || contents.window.innerWidth || window.innerWidth;
+      return { left: rect ? rect.left : 0, width };
+    };
+
+    const runZoneAction = (clientX) => {
+      const now = Date.now();
+      if (now - lastActionTime < 250) return;
+      lastActionTime = now;
+
+      const { left, width } = getViewerMetrics();
+      const relativeX = clientX - left;
+
+      if (relativeX < width * 0.35) {
+        prevPage();
+      } else if (relativeX > width * 0.65) {
+        nextPage();
+      } else {
+        toggleControls();
+      }
+    };
+
+    docEl.addEventListener('touchstart', e => {
+      const touch = (e.changedTouches && e.changedTouches[0]) || (e.touches && e.touches[0]);
+      if (!touch) return;
+      startX = touch.clientX;
+      startY = touch.clientY;
+      startTime = Date.now();
+    }, { passive: true });
+
+    docEl.addEventListener('touchend', e => {
+      const touch = (e.changedTouches && e.changedTouches[0]) || (e.touches && e.touches[0]);
+      if (!touch) return;
+
+      const now = Date.now();
+      lastTouchEndTime = now;
+
+      if (Math.abs(touch.clientX - startX) > 24 || Math.abs(touch.clientY - startY) > 24 || (now - startTime) > 450) {
+        return;
+      }
+
+      const sel = contents.window.getSelection();
+      if (sel && sel.toString().trim().length > 0) return;
+
+      if (e.cancelable) e.preventDefault();
+      runZoneAction(touch.clientX);
+    }, { passive: false });
+
+    docEl.addEventListener('click', e => {
+      if (Date.now() - lastTouchEndTime < 500) return;
+
+      const sel = contents.window.getSelection();
+      if (sel && sel.toString().trim().length > 0) return;
+
+      runZoneAction(e.clientX);
+    });
+  });
+}
   currentRendition.on("selected", (cfiRange) => {
     currentSelectedCfiRange = cfiRange;
   });

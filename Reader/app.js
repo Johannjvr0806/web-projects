@@ -641,7 +641,7 @@ function setupRenditionEvents() {
   });
 
   loadBookLocations(currentBookId, currentEpub, currentRendition);
-}
+
 
 async function loadBookLocations(bookId, epub, rendition) {
   try {
